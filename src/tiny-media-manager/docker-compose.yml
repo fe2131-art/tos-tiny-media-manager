@@ -1,0 +1,230 @@
+# ============================================================
+# tinyMediaManager 5.3.6 for TOS 7 (#1045)
+# - Upstream: https://www.tinymediamanager.org/
+#   (Apache-2.0, see upstream-LICENSE.txt; source at
+#   https://gitlab.com/tinyMediaManager/tinyMediaManager).
+#   Image: tinymediamanager/tinymediamanager:5.3.6 on Docker Hub.
+# - Image facts (measured 2026-12-20 via the Hub + registry
+#   APIs, both arches): amd64 690,416,313 B
+#   sha256:1ea0fe76b420e26be8efb57cba5ec7ac1b940fcd0b55744afa87cae603a2fc52,
+#   arm64 669,210,208 B
+#   sha256:c77eab646af3752a6cc96595a634548099624274dd481a79c0eb63394d1c8caf;
+#   manifest index sha256:0b8c559c9848cfb3f611aed1cbb9ba7569facb1e5ad7e1626eec615b728669e1.
+#   The version tag 5.3.6 is pinned; latest is prohibited.
+#   NOTE: the pool file named 5.1.3 (TrueNAS chart 1.2.19 /
+#   app 5.1.3), but 5.1.3 is a 2025-02-27 tag; 5.3.6
+#   (2026-12-08) is the current stable tag on both arches.
+#   The pool note mentioning "5.3.6" was correct.
+# - License: Apache-2.0 (image OCI label + AUR + FossHub +
+#   nixpkgs agree). GitLab LICENSE raw fetch was rate-limited
+#   (429) at verification time, so upstream-LICENSE.txt holds
+#   the canonical Apache 2.0 text; re-verify the upstream file
+#   hash at boot-check time (see research §2).
+#   FREEMIUM: the free version covers base features + the TMDB
+#   scraper with no time limit; PRO (12 EUR/yr) unlocks other
+#   scrapers, subtitles, Trakt and external tools. The launcher
+#   and license module are closed-source per upstream's own v4
+#   blog. This is disclosed in the .lang and Remarks, not hidden.
+# - Single container, one public port: 4000 inside (noVNC),
+#   19660 on the NAS, TCP only. The VNC port 5900 and the
+#   websockify port 6090 stay container-local (not published).
+#   The HTTP API port is not published (optional feature;
+#   upstream docs do not state its default port).
+# - Data: /data holds tmm settings, database, cache, logs and
+#   backups (-Dtmm.contentfolder=/data). It lives under the app
+#   data folder. /media/movies and /media/tvshows are the media
+#   folders (appdata subfolders data/media/movies and
+#   data/media/tvshows, audiobookshelf #175 precedent); put
+#   movies in data/media/movies and TV shows in
+#   data/media/tvshows, then add them as data sources in the
+#   first-run wizard. tmm needs read/write access to them
+#   (NFO files and renames).
+# - Non-root: the stock entrypoint (/usr/local/bin/startup.sh,
+#   max06/base-gui) REQUIRES root at start (groupadd/useradd/
+#   usermod/chown -R /app /data), then drops to uid 1000 with
+#   gosu for supervisord and its children. user: 1000:1000
+#   alone would die in the stock entrypoint, so the inline
+#   wrapper below REPLACES startup.sh and re-implements only
+#   the start-up preparation as uid 1000: DATA_DIR probe with
+#   D18 live-dir fallback, first-start random VNC password
+#   generation into a 600 file, VNC_ARGS construction, nginx
+#   started as non-root (config copied to /tmp with pid/log
+#   paths rewritten), then exec supervisord with the stock
+#   program set (Xtigervnc, websockify, openbox, app) — all
+#   as uid 1000. No root process remains. See research §4.
+# - Secrets (F10): no literal secret is baked into this file.
+#   The VNC password is generated once per instance into
+#   /data/vnc-password.txt (mode 600); the wrapper passes it
+#   to tigervncpasswd. There is no tmm user account. The VNC
+#   password file location is disclosed in the .lang/Remarks.
+# - External connections (C8, core function, not telemetry):
+#   scraping happens only when the user runs it (TMDB in the
+#   free version; TVDB/Fanart.tv/OMDb and others need PRO).
+#   Subtitles and Trakt need PRO. The launcher runs an
+#   update check at startup by default (confirmed by the
+#   boot-check log: launcher.log says "no update found").
+#   noVNC/websockify/nginx serve local files only.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback and the
+#   nginx runtime copy even if a TOS /tmp volume were
+#   root-owned in the review lab.
+# - Image size is large (~690 MB compressed). Pull with
+#   stack-pull, one image at a time.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: tinymediamanager/tinymediamanager:5.3.6
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - USER_ID=1000
+      - GROUP_ID=1000
+      - ALLOW_DIRECT_VNC=false
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/data/media/movies:/media/movies
+      - /Volume1/DockerAppData/__APP_ID__/data/media/tvshows:/media/tvshows
+    ports:
+      - "19660:4000"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1045.md section 4).
+    # Runs as uid 1000 and REPLACES the stock
+    # /usr/local/bin/startup.sh, which needs root for
+    # groupadd/useradd/usermod/chown. The wrapper only
+    # re-implements the start-up preparation as uid 1000:
+    # DATA_DIR probe (+ D18 live-dir fallback), first-start
+    # random VNC password generation, VNC_ARGS construction,
+    # nginx started as non-root, then exec supervisord with
+    # the stock program set (x11, websockify, openbox, app).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        #!/bin/bash
+        # tinyMediaManager 5.3.6 inline entrypoint.
+        set -eu
+        # DATA_DIR probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /data is not writable. On a normal
+        # install /data is used.
+        if touch /data/.wprobe 2>/dev/null; then
+          rm -f /data/.wprobe
+          DATA_DIR=/data
+          LIVE_MODE=0
+        else
+          DATA_DIR=/tmp/tmm-live
+          LIVE_MODE=1
+          mkdir -p "$$DATA_DIR"
+          # Take in readable existing data first, so an
+          # upgrade keeps its settings, database and VNC
+          # password. cp -r (not -a) so ownership is not
+          # preserved: as uid 1000, cp -a would fail trying
+          # to chown to root. Re-add write permission right
+          # after (HabitTrove trap: a 555 source would make
+          # the live dir read-only).
+          for entry in /data/* /data/.[!.]*; do
+            [ -e "$$entry" ] || continue
+            base="$$(basename "$$entry")"
+            [ -e "$$DATA_DIR/$$base" ] && continue
+            [ -r "$$entry" ] || continue
+            cp -r "$$entry" "$$DATA_DIR/" 2>/dev/null || true
+          done
+          chmod -R u+w "$$DATA_DIR"
+        fi
+        export DATA_DIR
+        export HOME="$$DATA_DIR"
+        umask "$${UMASK:-0022}"
+        # First-start VNC password: upstream leaves the noVNC
+        # UI unauthenticated by default (PASSWORD empty).
+        # Generate a random one once per instance and store
+        # it in a 600 file the user can read; never leave the
+        # remote UI without a password. Only when the file
+        # does not exist yet (upgrades keep their password).
+        PW_FILE="$$DATA_DIR/vnc-password.txt"
+        if [ -s "$$PW_FILE" ]; then
+          PASSWORD="$$(cat "$$PW_FILE")"
+        else
+          PASSWORD="$$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 16)"
+          printf '%s\n' "$$PASSWORD" > "$$PW_FILE"
+          chmod 600 "$$PW_FILE"
+        fi
+        export PASSWORD
+        mkdir -p "$$DATA_DIR/.vnc"
+        printf '%s\n' "$$PASSWORD" | /usr/bin/tigervncpasswd -f > "$$DATA_DIR/.vnc/passwd"
+        chmod 600 "$$DATA_DIR/.vnc/passwd"
+        # VNC_ARGS in the stock shape (startup.sh): geometry,
+        # rfbport, sharing/input flags, -localhost (compose
+        # sets ALLOW_DIRECT_VNC=false; 5900 is not published),
+        # password file + VncAuth.
+        VNC_ARGS="-geometry 1024x768 -rfbport 5900 -AlwaysShared -AcceptKeyEvents -AcceptPointerEvents -AcceptSetDesktopSize -SendCutText -AcceptCutText -localhost -PasswordFile $$DATA_DIR/.vnc/passwd -SecurityTypes VncAuth,TLSVnc"
+        export VNC_ARGS
+        # nginx as non-root: the Debian nginx-light config
+        # writes pid to /run/nginx.pid and logs to
+        # /var/log/nginx/, neither writable as uid 1000.
+        # Copy the config to /tmp and rewrite those paths.
+        # The `user www-data;` directive is ignored when the
+        # master process is not root (warning only).
+        mkdir -p /tmp/nginx-run
+        # The stock config includes /etc/nginx/modules-enabled/*.conf,
+        # whose load_module uses a prefix-relative path (modules/...).
+        # With -p /tmp/nginx-run that resolves under the new prefix,
+        # so link the real module dir in (without it nginx -t dies
+        # on dlopen()).
+        ln -sfn /usr/lib/nginx/modules /tmp/nginx-run/modules
+        cp /etc/nginx/nginx.conf /tmp/nginx-run/nginx.conf
+        sed -i -e 's|/run/nginx.pid|/tmp/nginx-run/nginx.pid|g' -e 's|/var/log/nginx/|/tmp/nginx-run/|g' -e 's|include /etc/nginx/sites-enabled/\*;|include /etc/nginx/sites-enabled/vnc.conf;|' /tmp/nginx-run/nginx.conf
+        # The stock sites-enabled/default listens on port 80, which uid
+        # 1000 cannot bind; the package only publishes the vnc site, so
+        # include just that one (port 80 is not published anyway).
+        # The compiled temp paths (/var/lib/nginx/*) and lock file
+        # (/var/lock/nginx.lock) are absolute and root-owned, so point
+        # them under /tmp/nginx-run as well (otherwise nginx -t dies on
+        # mkdir() permission denied).
+        sed -i -e 's|^pid /tmp/nginx-run/nginx.pid;|pid /tmp/nginx-run/nginx.pid;\nlock_file /tmp/nginx-run/nginx.lock;|' -e 's|^http {|http {\n  client_body_temp_path /tmp/nginx-run/body;\n  proxy_temp_path /tmp/nginx-run/proxy;\n  fastcgi_temp_path /tmp/nginx-run/fastcgi;\n  uwsgi_temp_path /tmp/nginx-run/uwsgi;\n  scgi_temp_path /tmp/nginx-run/scgi;|' /tmp/nginx-run/nginx.conf
+        mkdir -p /tmp/nginx-run/body /tmp/nginx-run/proxy /tmp/nginx-run/fastcgi /tmp/nginx-run/uwsgi /tmp/nginx-run/scgi
+        /usr/sbin/nginx -t -c /tmp/nginx-run/nginx.conf -p /tmp/nginx-run/
+        /usr/sbin/nginx -c /tmp/nginx-run/nginx.conf -p /tmp/nginx-run/
+        # Fail fast if nginx did not come up (NGINX_PORT is
+        # 4000 in the package; the boot-check harness sets
+        # 18087 so the chroot does not clash with the host).
+        NGINX_PORT="$${NGINX_PORT:-4000}"
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          if python3 -c "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:'+sys.argv[1]+'/', timeout=3)" "$$NGINX_PORT" >/dev/null 2>&1; then
+            break
+          fi
+          if [ "$$i" = "10" ]; then
+            echo "[tmm] nginx did not answer on $$NGINX_PORT" >&2
+            exit 1
+          fi
+          sleep 1
+        done
+        # Hand over to supervisord with the stock program set
+        # (x11, websockify, openbox, app). LAUNCH is the stock
+        # Cmd with the probed content folder; in live mode the
+        # content folder is the live dir, not /data.
+        export LAUNCH="/app/tinyMediaManager -Dtmm.contentfolder=$$DATA_DIR"
+        export AUTOSTART=true
+        export APP=tinyMediaManager
+        exec /usr/bin/supervisord -c /etc/supervisord.conf
+    # Healthcheck: the image ships no HEALTHCHECK and no curl /
+    # wget / nc, but base-gui installs python3-minimal, so probe
+    # the noVNC page with urllib. nginx answering on 4000 proves
+    # the web stack is up; tmm itself is checked separately at
+    # boot-check time (process + /data writes). start_period is
+    # long because the Java + X + VNC stack is slow to start.
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+x-app-meta:
+  web:
+    port: 19660
+    protocol: http
